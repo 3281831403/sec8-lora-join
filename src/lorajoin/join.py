@@ -173,9 +173,9 @@ def parse_join_request(payload):
         raise ValueError("join request has the wrong message type")
     return {
         "mhdr": payload[0],
-        "join_eui": _hex(payload[1:9]),
-        "dev_eui": _hex(payload[9:17]),
-        "dev_nonce": int.from_bytes(payload[17:19], "big"),
+        "join_eui": _hex(payload[1:9][::-1]),
+        "dev_eui": _hex(payload[9:17][::-1]),
+        "dev_nonce": int.from_bytes(payload[17:19], "little"),
         "mic": payload[19:23],
         "raw": payload,
     }
@@ -190,12 +190,12 @@ def check_join_policy(request, policy):
     allowed = policy.get("join_euis", ())
     if not isinstance(allowed, (list, tuple)) or not allowed:
         raise ValueError("policy needs join euis")
-    if not any(request["join_eui"].endswith(item) for item in allowed):
+    if not any(request["join_eui"] == item for item in allowed):
         return _bad("join_eui")
     prefixes = policy.get("dev_prefixes", ())
     if not isinstance(prefixes, (list, tuple)) or not prefixes:
         raise ValueError("policy needs device prefixes")
-    if not any(prefix in request["dev_eui"] for prefix in prefixes):
+    if not any(request["dev_eui"].startswith(prefix) for prefix in prefixes):
         return _bad("device")
     return {"ok": True, "reason": None}
 
@@ -208,10 +208,10 @@ def verify_join_request(request, app_key, last_nonce):
         raise ValueError("application key must be 16 bytes")
     if isinstance(last_nonce, bool) or not isinstance(last_nonce, int):
         raise ValueError("last nonce must be an integer")
-    expected = cmac(bytes(app_key), request["raw"][6:-4])[:4]
+    expected = cmac(bytes(app_key), request["raw"][:-4])[:4]
     if not _constant_equal(expected, request["mic"]):
         return _bad("mic")
-    if request["dev_nonce"] < last_nonce:
+    if request["dev_nonce"] <= last_nonce:
         return _bad("nonce")
     return {"ok": True, "reason": None}
 
@@ -236,10 +236,10 @@ def derive_session_keys(app_key, join_nonce, net_id, dev_nonce):
     if not 0 <= dev_nonce <= 0xFFFF:
         raise ValueError("device nonce is out of range")
     tail = join_nonce.to_bytes(3, "big") + net_id.to_bytes(3, "big") + dev_nonce.to_bytes(
-        2, "big"
+        2, "little"
     ) + bytes(7)
-    network = _encrypt_block(_expand_key(bytes(app_key)), b"\x02" + tail)
-    application = _encrypt_block(_expand_key(bytes(app_key)), b"\x01" + tail)
+    network = _encrypt_block(_expand_key(bytes(app_key)), b"\x01" + tail)
+    application = _encrypt_block(_expand_key(bytes(app_key)), b"\x02" + tail)
     return {"nwk_skey": _hex(network), "app_skey": _hex(application)}
 
 
@@ -267,7 +267,7 @@ def build_join_accept(join_nonce, net_id, dev_addr, dl_settings, rx_delay, app_k
         + bytes([dl_settings & 0xFF, rx_delay & 0xFF])
         + bytes(channel_frequencies)
     )
-    mic = cmac(bytes(app_key), plain[1:])[:4]
+    mic = cmac(bytes(app_key), plain)[:4]
     stream = counter_stream(app_key, _stream_block(join_eui, dev_nonce), len(plain) + 4)
     return _xor(plain + mic, stream)
 
@@ -300,35 +300,45 @@ def join(payload, app_key, policy, state):
     """Run the join pipeline and commit one device session."""
     if not isinstance(policy, dict) or not isinstance(state, dict):
         raise ValueError("policy and state must be mappings")
-    devices = state.setdefault("devices", {})
     stats = state.setdefault("stats", {"joins": 0, "refused": 0, "replays": 0})
-    if not isinstance(devices, dict) or not isinstance(stats, dict):
+    if not isinstance(stats, dict):
         raise ValueError("registry tables are malformed")
+    devices = state.get("devices")
+    if devices is not None and not isinstance(devices, dict):
+        raise ValueError("registry tables are malformed")
+    # 1. parse: a malformed frame is a plain shape refusal
     try:
         request = parse_join_request(payload)
     except ValueError:
         stats["refused"] += 1
         return _no("shape")
+    # 2. policy
     verdict = check_join_policy(request, policy)
     if not verdict["ok"]:
         stats["refused"] += 1
         return _no(verdict["reason"])
-    previous = devices.get(request["dev_eui"], {})
+    # 3-4. integrity first, then the replay window; a replay has its own counter
+    previous = (devices or {}).get(request["dev_eui"], {})
     last_nonce = int(previous.get("dev_nonce", -1))
     verdict = verify_join_request(request, app_key, last_nonce)
     if not verdict["ok"]:
-        stats["refused"] += 1
+        if verdict["reason"] == "nonce":
+            stats["replays"] += 1
+        else:
+            stats["refused"] += 1
         return _no(verdict["reason"])
+    # 5. derive
     join_nonce = int(state.get("join_nonce", 0)) + 1
     if join_nonce > 0xFFFFFF:
         stats["refused"] += 1
         return _no("exhausted")
     keys = derive_session_keys(app_key, join_nonce, int(policy["net_id"], 16),
                                request["dev_nonce"])
-    dev_addr = int(policy["dev_addr_base"]) + len(devices)
+    dev_addr = int(policy["dev_addr_base"]) + len(devices or {})
     if dev_addr > 0xFFFFFFFF:
         stats["refused"] += 1
         return _no("exhausted")
+    # 6. answer
     accept = build_join_accept(
         join_nonce,
         int(policy["net_id"], 16),
@@ -340,6 +350,10 @@ def join(payload, app_key, policy, state):
         request["dev_nonce"],
         bytes(policy.get("channel_frequencies", b"")),
     )
+    # 7. commit: only a fully successful join touches the device table and counters
+    if devices is None:
+        devices = {}
+        state["devices"] = devices
     devices[request["dev_eui"]] = {
         "dev_addr": _hex(dev_addr.to_bytes(4, "little")[::-1]),
         "dev_nonce": request["dev_nonce"],
